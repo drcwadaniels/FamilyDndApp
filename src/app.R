@@ -162,11 +162,6 @@ ui <- fluidPage(
       'body{max-width:1200px;margin:auto;background:#faf9f6} .well{background:#f2efe8} .btn{margin-bottom:5px} pre{white-space:pre-wrap}'
     )
   )),
-  tags$script(
-    HTML(
-      "$(document).on('input', '#scene, #notes', function() { if(window.Shiny) Shiny.setInputValue(this.id, this.value, {priority: 'event'}); });"
-    )
-  ),
   titlePanel('Family Adventures — GM Companion v8 (fresh startup)'),
   sidebarLayout(
     sidebarPanel(
@@ -190,6 +185,7 @@ ui <- fluidPage(
       downloadButton('save', 'Save campaign'),
       fileInput('load', 'Load campaign (.json)', accept =
                   '.json'),
+      actionButton('resume', 'Resume last autosave'),
       textOutput('autosave_status'),
       hr(),
       tags$strong(textOutput('campaign_title')),
@@ -269,9 +265,11 @@ ui <- fluidPage(
           'Encounters',
           br(),
           tableOutput('combat'),
-          textInput(
+          selectizeInput(
             'initiative',
-            'Initiative order (comma-separated character names)'
+            'Initiative order (pick characters in turn order)',
+            choices = NULL,
+            multiple = TRUE
           ),
           actionButton('start', 'Start encounter'),
           actionButton('next_turn', 'Next turn'),
@@ -310,8 +308,13 @@ ui <- fluidPage(
 
 # SERVER -----------------------------------------------------------------
 server <- function(input, output, session) {
-  # Store the latest campaign locally, beside app.R. JSON exports remain available.
-  autosave_dir <- file.path(getwd(), 'autosaves')
+  # Autosave folder: option > env var > ./autosaves (runApp() sets wd to the app folder).
+  autosave_dir <- getOption('familydnd.autosave_dir',
+                           Sys.getenv('FAMILYDND_AUTOSAVE_DIR',
+                                      file.path(getwd(), 'autosaves')))
+  autosave_dir <- normalizePath(path.expand(autosave_dir),
+                                winslash = '/',
+                                mustWork = FALSE)
   dir.create(autosave_dir,
              showWarnings = FALSE,
              recursive = TRUE)
@@ -349,7 +352,7 @@ server <- function(input, output, session) {
   game <- reactiveVal(default_game)
   campaign_active <- FALSE
   status <- reactiveVal('Ready — create or load a campaign. Autosave begins with play.')
-  output$autosave_status <- renderText(status())
+  output$autosave_status <- renderText(paste0(status(), ' (folder: ', autosave_dir, ')'))
   # A non-reactive snapshot also works when the browser disconnects.
   snapshot <- isolate(game())
   persist <- function(g) {
@@ -382,14 +385,17 @@ server <- function(input, output, session) {
       FALSE
     })
   }
+  observe(snapshot <<- game())
+  # Debounced so typing in scene/notes doesn't write a snapshot per keystroke.
+  autosave_game <- debounce(game, 3000)
   observe({
-    snapshot <<- game()
+    g <- autosave_game()
     # Never rotate existing backups just because an empty app was opened.
     if (!campaign_active &&
-        identical(snapshot, default_game))
+        identical(g, default_game))
       return()
     campaign_active <<- TRUE
-    ok <- persist(snapshot)
+    ok <- persist(g)
     status(if (ok)
       paste('Autosaved', format(Sys.time(), '%H:%M:%S'))
       else
@@ -421,8 +427,12 @@ server <- function(input, output, session) {
     g$party[[id]] <- f(g$party[[id]])
     game(log_event(g, message))
   }
-  whole <- function(x, lo = 0, hi = 10000) {
-    req(length(x) == 1, is.finite(x), x == floor(x), x >= lo, x <= hi)
+  whole <- function(x, lo = 0, hi = 10000, label = 'Value') {
+    if (length(x) != 1 || !is.finite(x) || x != floor(x) || x < lo || x > hi) {
+      showNotification(sprintf('%s must be a whole number from %s to %s.', label, lo, hi),
+                       type = 'error')
+      req(FALSE)
+    }
     as.integer(x)
   }
   manual <- reactive(identical(input$dice_source, 'manual'))
@@ -536,8 +546,15 @@ server <- function(input, output, session) {
     g$notes <- input$notes
     game(g)
   }, ignoreInit = TRUE)
-  observeEvent(game()$party, {
-    ids <- names(game()$party)
+  # reactiveVal only invalidates when the roster actually changes, so HP edits
+  # and log entries don't reset selections made elsewhere (e.g. Next turn).
+  party_ids <- reactiveVal(character())
+  observe(party_ids(as.character(names(game()$party))))
+  known_ids <- character()
+  observeEvent(party_ids(), {
+    ids <- party_ids()
+    added <- setdiff(ids, known_ids)
+    known_ids <<- ids
     keep <- function(x)
       if (length(x) && x %in% ids)
         x
@@ -546,12 +563,19 @@ server <- function(input, output, session) {
     updateSelectInput(session,
                       'actor',
                       choices = ids,
-                      selected = keep(isolate(input$actor)))
+                      selected = if (length(added) == 1L)
+                        added
+                      else
+                        keep(isolate(input$actor)))
     updateSelectInput(session,
                       'victim',
                       choices = ids,
                       selected = keep(isolate(input$victim)))
-  })
+    updateSelectizeInput(session,
+                         'initiative',
+                         choices = ids,
+                         selected = intersect(isolate(input$initiative), ids))
+  }, ignoreNULL = FALSE)
   output$campaign_title <- renderText(paste(game()$name, '—', game()$system))
   output$character_fields <- renderUI({
     e <- engine()
@@ -582,22 +606,25 @@ server <- function(input, output, session) {
     )
   })
   read_character <- function() {
-    req(nzchar(trimws(input$name)))
+    if (!nzchar(trimws(input$name))) {
+      showNotification('Enter a character name.', type = 'error')
+      req(FALSE)
+    }
     e <- engine()
     stats <- setNames(lapply(e$stats, function(s)
-      whole(input[[paste0('stat_', s)]], 1, e$maxstat)), e$stats)
+      whole(input[[paste0('stat_', s)]], 1, e$maxstat, s)), e$stats)
     new_character(
       trimws(input$name),
       input$role,
-      whole(input$level, 1, 20),
+      whole(input$level, 1, 20, 'Level'),
       if (kitten())
         stats$Strong + stats$Smart
       else
-        whole(input$hp, 1),
+        whole(input$hp, 1, label = e$health),
       if (kitten())
         0
       else
-        whole(input$armor),
+        whole(input$armor, label = e$defense),
       stats,
       if (princess())
         whole(input$gift)
@@ -621,10 +648,6 @@ server <- function(input, output, session) {
     }
     g$party[[p$name]] <- p
     game(log_event(g, paste('Added', p$name)))
-    updateSelectInput(session,
-                      'actor',
-                      choices = names(g$party),
-                      selected = p$name)
   })
   observeEvent(input$edit, {
     p <- actor()
@@ -659,8 +682,15 @@ server <- function(input, output, session) {
     p <- actor()
     g <- game()
     g$party[[p$name]] <- NULL
-    g$order <- setdiff(g$order, p$name)
-    g$turn <- 1L
+    # Keep the current turn on the same character when someone leaves the order.
+    i <- match(p$name, g$order)
+    if (!is.na(i)) {
+      g$order <- g$order[-i]
+      if (i < g$turn)
+        g$turn <- g$turn - 1L
+      if (g$turn > length(g$order))
+        g$turn <- 1L
+    }
     game(log_event(g, paste('Removed', p$name)))
     last(NULL)
   })
@@ -670,7 +700,11 @@ server <- function(input, output, session) {
       p$name,
       paste('Level', p$level),
       paste(engine()$health, p$hp, '/', p$maxhp),
-      paste(names(p$stats), unlist(p$stats)),
+      if (engine()$kind == 'd20') {
+        v <- as.integer(unlist(p$stats))
+        sprintf('%s %d (%+d)', names(p$stats), v, as.integer(floor((v - 10) / 2)))
+      } else
+        paste(names(p$stats), unlist(p$stats)),
       if (engine()$low)
         c(
           paste('Gift:', p$gift, '/', p$maxgift),
@@ -686,26 +720,52 @@ server <- function(input, output, session) {
     g <- game()
     if (!length(g$party))
       return(NULL)
-    do.call(rbind, lapply(g$party, function(p)
-      data.frame(
+    current <- if (length(g$order))
+      g$order[g$turn]
+    else
+      ''
+    do.call(rbind, lapply(g$party, function(p) {
+      d <- data.frame(
         Name = p$name,
         Role = p$role,
-        HP = p$hp,
-        Max = p$maxhp,
-        Defense = p$armor
-      )))
+        HP = sprintf('%d / %d', as.integer(p$hp), as.integer(p$maxhp))
+      )
+      if (length(g$order))
+        d <- cbind(Turn = if (identical(p$name, current)) '>>' else '', d)
+      if (!kitten())
+        d$Defense <- p$armor
+      if (princess()) {
+        d$Gift <- sprintf('%d / %d', as.integer(p$gift), as.integer(p$maxgift))
+        d$Heart <- sprintf('%d / %d', as.integer(p$heart), as.integer(p$maxheart))
+      }
+      if (kitten())
+        d[['Furr-endship']] <- sprintf('%d / %d', as.integer(p$heart), as.integer(p$maxheart))
+      d$Status <- if (p$hp <= 0) 'DOWN' else ''
+      d
+    }))
   })
   output$party <- renderTable(party_table())
   output$combat <- renderTable(party_table())
-  observeEvent(input$hurt, {
-    a <- whole(input$amount)
-    change(input$actor, function(p) {
+  # Single damage path so armor reduction (P&P) applies the same everywhere.
+  deal_damage <- function(id, raw, ignore_armor = FALSE) {
+    req(id)
+    p <- game()$party[[id]]
+    req(p)
+    a <- if (engine()$low && !ignore_armor)
+      max(0, raw - p$armor)
+    else
+      raw
+    change(id, function(p) {
       p$hp <- max(0, p$hp - a)
       p
-    }, paste(input$actor, 'takes', a, 'damage'))
+    }, paste(id, 'takes', a, 'damage', if (a != raw)
+      paste0('(', raw, ' before armor)')))
+  }
+  observeEvent(input$hurt, {
+    deal_damage(input$actor, whole(input$amount, label = 'Damage amount'))
   })
   observeEvent(input$heal, {
-    a <- whole(input$amount)
+    a <- whole(input$amount, label = 'Healing amount')
     change(input$actor, function(p) {
       p$hp <- min(p$maxhp, p$hp + a)
       p
@@ -781,13 +841,13 @@ server <- function(input, output, session) {
       if (e$low)
         0
       else if (kitten())
-        whole(input$dc, 1, 4)
+        whole(input$dc, 1, 4, 'Successes required')
       else
-        whole(input$dc, 1),
+        whole(input$dc, 1, label = 'DC / target AC'),
       if (kitten())
         0
       else
-        whole(input$bonus, -100, 100),
+        whole(input$bonus, -100, 100, 'Bonus'),
       input$mode,
       input$action,
       obtain(test_count(), if (kitten())
@@ -904,8 +964,12 @@ server <- function(input, output, session) {
               if (manual())
                 textInput('manual_reroll', 'Physical reroll (one d6)'),
               actionButton('reroll', 'Reroll selected die (GM permits)'),
-              selectInput('friend_helper', 'Spend Furr-endship from', choices =
-                            r$actor),
+              selectInput(
+                'friend_helper',
+                'Spend Furr-endship from',
+                choices = names(game()$party),
+                selected = r$actor
+              ),
               actionButton('friend_help', 'Add 1 success')
             ),
           selectInput(
@@ -991,9 +1055,13 @@ server <- function(input, output, session) {
     req(kitten())
     r <- last()
     req(r, r$total < 4)
-    id <- r$actor
+    id <- input$friend_helper
     p <- game()$party[[id]]
-    req(p, p$heart > 0)
+    req(p)
+    if (p$heart < 1) {
+      showNotification(paste(id, 'has no Furr-endship left.'), type = 'warning')
+      return()
+    }
     z <- revise_pool(r, r$dice, r$extra + 1L)
     last(z)
     change(id, function(p) {
@@ -1018,7 +1086,11 @@ server <- function(input, output, session) {
   observeEvent(input$gift_roll, {
     p <- actor()
     req(engine()$low)
-    n <- whole(input$gift_n, 1, p$gift)
+    if (p$gift < 1) {
+      showNotification(paste(p$name, 'has no Gift Dice left.'), type = 'warning')
+      return()
+    }
+    n <- whole(input$gift_n, 1, p$gift, 'Gift Dice to invoke')
     x <- obtain(n, 6, 'manual_gift')
     change(p$name, function(p) {
       p$gift <- p$gift - sum(x >= 4)
@@ -1051,7 +1123,11 @@ server <- function(input, output, session) {
   observeEvent(input$picnic, {
     p <- actor()
     req(engine()$low)
-    n <- whole(input$heart_n, 1, p$heart)
+    if (p$heart < 1) {
+      showNotification(paste(p$name, 'has no Heart Dice left.'), type = 'warning')
+      return()
+    }
+    n <- whole(input$heart_n, 1, p$heart, 'Heart Dice for picnic')
     x <- obtain(n, 4, 'manual_picnic')
     change(p$name, function(p) {
       p$heart <- p$heart - n
@@ -1098,7 +1174,7 @@ server <- function(input, output, session) {
     ))
   })
   observeEvent(input$free_roll, {
-    x <- obtain(whole(input$n, 1, 100),
+    x <- obtain(whole(input$n, 1, 100, 'Dice'),
                 as.integer(input$sides),
                 'manual_free')
     msg <- paste(source_label(), paste(x, collapse = ', '), '| Total:', sum(x))
@@ -1113,17 +1189,17 @@ server <- function(input, output, session) {
   })
   observeEvent(input$start, {
     g <- game()
-    ids <- trimws(strsplit(input$initiative, ',', fixed = TRUE)[[1]])
+    ids <- as.character(input$initiative)
     if (!length(ids) ||
-        anyDuplicated(ids) ||
         !all(ids %in% names(g$party))) {
-      showNotification('Enter unique existing character names.', type = 'error')
+      showNotification('Pick at least one character for initiative.', type = 'error')
       return()
     }
     g$order <- ids
     g$turn <- 1L
     g$round <- 1L
     game(log_event(g, 'Encounter started'))
+    updateSelectInput(session, 'actor', selected = ids[1])
   })
   observeEvent(input$end, {
     g <- game()
@@ -1164,6 +1240,7 @@ server <- function(input, output, session) {
       g$round <- g$round + 1L
     }
     game(g)
+    updateSelectInput(session, 'actor', selected = g$order[g$turn])
   })
   output$turn <- renderText({
     g <- game()
@@ -1177,13 +1254,7 @@ server <- function(input, output, session) {
     req(id)
     p <- game()$party[[id]]
     req(p)
-    a <- whole(input$damage)
-    if (engine()$low && !input$ignore_armor)
-      a <- max(0, a - p$armor)
-    change(id, function(p) {
-      p$hp <- max(0, p$hp - a)
-      p
-    }, paste(id, 'takes', a, 'damage'))
+    deal_damage(id, whole(input$damage, label = 'Raw damage'), isTRUE(input$ignore_armor))
   })
   output$journal <- renderText(paste(rev(game()$log), collapse = '\n'))
   output$save <- downloadHandler(
@@ -1192,9 +1263,9 @@ server <- function(input, output, session) {
     content = function(file)
       jsonlite::write_json(game(), file, auto_unbox = TRUE, pretty = TRUE)
   )
-  observeEvent(input$load, {
+  load_campaign <- function(path) {
     tryCatch({
-      g <- jsonlite::read_json(input$load$datapath, simplifyVector = FALSE)
+      g <- jsonlite::read_json(path, simplifyVector = FALSE)
       stopifnot(
         is.list(g),
         g$system %in% names(engines),
@@ -1213,8 +1284,21 @@ server <- function(input, output, session) {
                   is.numeric(p$hp),
                   is.numeric(p$maxhp))
       sync(g)
-    }, error = function(e)
-      showNotification('Invalid campaign file.', type = 'error'))
+      TRUE
+    }, error = function(e) {
+      showNotification('Invalid campaign file.', type = 'error')
+      FALSE
+    })
+  }
+  observeEvent(input$load, load_campaign(input$load$datapath))
+  observeEvent(input$resume, {
+    paths <- save_files()
+    if (!length(paths)) {
+      showNotification('No autosaves found yet.', type = 'warning')
+      return()
+    }
+    if (load_campaign(paths[1]))
+      showNotification(paste('Resumed', game()$name))
   })
 }
 stopifnot(identical(
